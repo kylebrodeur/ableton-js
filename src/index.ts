@@ -19,6 +19,11 @@ import { packageVersion } from "./util/package-version.js";
 import { Cache, isCached, CacheResponse } from "./util/cache.js";
 import { Logger } from "./util/logger.js";
 import { Session } from "./ns/session.js";
+import {
+  ConnectionOptions,
+  ResolvedConnection,
+  resolveConnection,
+} from "./util/connection.js";
 
 const SERVER_PORT_FILE = "ableton-js-server.port";
 const CLIENT_PORT_FILE = "ableton-js-client.port";
@@ -77,10 +82,13 @@ export class DisconnectError extends Error {
   }
 }
 
-export interface AbletonOptions {
+export interface AbletonOptions extends ConnectionOptions {
   /**
    * Name of the file containing the port of the Remote Script. This
    * file is expected to be in the OS' tmp directory.
+   *
+   * Ignored when a fixed `serverPort` is set (LAN topology), since port-file
+   * discovery is disabled in that case.
    *
    * @default ableton-js-server.port
    */
@@ -164,6 +172,7 @@ export class Ableton extends EventEmitter<EventMap> {
 
   private clientPortFile: string;
   private serverPortFile: string;
+  private connection: ResolvedConnection;
   private logger: Logger | undefined;
   private clientState: "closed" | "starting" | "started" = "closed";
   private cancelDisconnectEvents: Array<() => unknown> = [];
@@ -190,6 +199,14 @@ export class Ableton extends EventEmitter<EventMap> {
       os.tmpdir(),
       this.options?.serverPortFile ?? SERVER_PORT_FILE,
     );
+
+    // Resolve LAN addressing (host/ports/bind) from options + environment. On
+    // the same machine this stays at the stock 127.0.0.1 + port-file defaults;
+    // pinning a server port switches to the fixed-port LAN topology.
+    this.connection = resolveConnection(this.options);
+    if (this.connection.serverPort !== undefined) {
+      this.serverPort = this.connection.serverPort;
+    }
   }
 
   private handleConnect(type: ConnectEventType) {
@@ -263,14 +280,37 @@ export class Ableton extends EventEmitter<EventMap> {
       const port = this.client?.address().port;
       this.logger?.info("Client is bound and listening", { port });
 
-      // Write used port to a file so Live can read from it on startup
-      await writeFile(this.clientPortFile, String(port));
+      // Write used port to a file so Live can read from it on startup. Skipped
+      // on the LAN topology, where the port is pinned and the host can't see
+      // this machine's temp dir.
+      if (this.connection.usePortFiles) {
+        await writeFile(this.clientPortFile, String(port));
+      }
     });
 
-    this.client.bind(undefined, "127.0.0.1");
+    // Capture the "listening" event before binding so the fixed-port path can
+    // wait for the socket to be bound before its first send (the port-file path
+    // gets this wait for free while polling the server port file).
+    const listening = new Promise<void>((res) =>
+      this.client?.once("listening", () => res()),
+    );
+
+    this.client.bind(this.connection.clientPort, this.connection.bindAddress);
+
+    // When the server port is pinned (LAN topology), skip tempdir port-file
+    // discovery entirely — we already know where Live is listening. Wait for the
+    // socket to finish binding so we don't send before it's ready.
+    if (!this.connection.usePortFiles) {
+      await listening;
+      this.logger?.info("Using fixed server port:", {
+        port: this.serverPort,
+        host: this.connection.host,
+      });
+    }
 
     // Wait for the server port file to exist
-    const sentPort = await new Promise<boolean>(async (res) => {
+    const sentPort = this.connection.usePortFiles
+      ? await new Promise<boolean>(async (res) => {
       try {
         const serverPort = await readFile(this.serverPortFile);
         this.serverPort = Number(serverPort.toString());
@@ -308,7 +348,8 @@ export class Ableton extends EventEmitter<EventMap> {
           res(false);
         }
       });
-    });
+        })
+      : false;
 
     this.logger?.debug("Receive Buffer Size:", this.client.getRecvBufferSize());
 
@@ -388,7 +429,15 @@ export class Ableton extends EventEmitter<EventMap> {
   /** Closes the client */
   async close() {
     this.logger?.info("Closing the client");
-    unwatchFile(this.serverPortFile);
+
+    // Mark closed up front so any command queued/in-flight during teardown bails
+    // out of sendRaw instead of touching the socket as it's being torn down.
+    this.clientState = "closed";
+    this._isConnected = false;
+
+    if (this.connection.usePortFiles) {
+      unwatchFile(this.serverPortFile);
+    }
 
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
@@ -710,6 +759,13 @@ export class Ableton extends EventEmitter<EventMap> {
       );
     }
 
+    // The socket may have been closed while a command was queued (p-limit) or
+    // in-flight between chunks. Sending on a closed socket throws EBADF, so bail
+    // out quietly instead — the pending command will reject via its own timeout.
+    if (this.clientState === "closed") {
+      return;
+    }
+
     const buffer = deflateSync(Buffer.from(msg));
 
     const byteLimit = this.client.getSendBufferSize() - 100;
@@ -727,7 +783,13 @@ export class Ableton extends EventEmitter<EventMap> {
         // Chunk data
         buffer.subarray(i * byteLimit, i * byteLimit + byteLimit),
       ]);
-      this.client.send(chunk, 0, chunk.length, this.serverPort, "127.0.0.1");
+      this.client.send(
+        chunk,
+        0,
+        chunk.length,
+        this.serverPort,
+        this.connection.host,
+      );
       // Add a bit of a delay between sent chunks to reduce the chance of the
       // receiving buffer filling up which would cause chunks to be discarded.
       await new Promise((res) => setTimeout(res, 1));

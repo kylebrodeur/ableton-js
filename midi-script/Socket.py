@@ -7,6 +7,7 @@ import tempfile
 import sys
 
 from .Logging import logger
+from .Addressing import resolve_addressing
 
 import Live
 
@@ -32,8 +33,11 @@ class Socket(object):
 
     def __init__(self, handler):
         self.input_handler = handler
-        self._server_addr = ("127.0.0.1", 0)
-        self._client_addr = ("127.0.0.1", 39031)
+        addressing = resolve_addressing(os.environ)
+        self._addressing = addressing
+        self._use_port_files = addressing["use_port_files"]
+        self._server_addr = (addressing["server_bind"], addressing["server_port"])
+        self._client_addr = (addressing["client_host"], addressing["client_port"])
         self._last_error = ""
         self._socket = None
         self._chunk_limit = None
@@ -54,10 +58,15 @@ class Socket(object):
     def set_client_port(self, port):
         logger.info("Setting client port: " + str(port))
         self.show_message("Client connected on port " + str(port))
-        self._client_addr = ("127.0.0.1", int(port))
+        self._client_addr = (self._addressing["client_host"], int(port))
 
     def read_remote_port(self):
         '''Reads the port our client is listening on'''
+
+        # On the LAN topology the client lives on another machine and can't share
+        # this host's temp dir, so the client address is fixed via env instead.
+        if not self._use_port_files:
+            return
 
         try:
             os.stat(client_port_path)
@@ -100,7 +109,13 @@ class Socket(object):
         logger.info("Initializing socket")
 
         try:
-            self._server_addr = ("127.0.0.1", 0)
+            # Bind the resolved interface/port: 127.0.0.1 + ephemeral on the
+            # same-machine default, or a routable interface + fixed port on the
+            # LAN topology.
+            self._server_addr = (
+                self._addressing["server_bind"],
+                self._addressing["server_port"],
+            )
 
             self._socket = socket.socket(
                 socket.AF_INET, socket.SOCK_DGRAM)
@@ -114,14 +129,17 @@ class Socket(object):
 
             logger.info("Chunk limit: " + str(self._chunk_limit))
 
-            # Write the chosen port to a file
-            try:
-                with open(server_port_path, "w") as file:
-                    file.write(str(port))
-            except Exception as e:
-                self.log_error_once(
-                    "Couldn't save port in file: " + str(e.args))
-                raise e
+            # Write the chosen port to a file so the same-machine client can
+            # discover it. Skipped on the LAN topology (fixed port, no shared
+            # temp dir).
+            if self._use_port_files:
+                try:
+                    with open(server_port_path, "w") as file:
+                        file.write(str(port))
+                except Exception as e:
+                    self.log_error_once(
+                        "Couldn't save port in file: " + str(e.args))
+                    raise e
 
             try:
                 self.send("connect", {"port": port}, immediate=True)
